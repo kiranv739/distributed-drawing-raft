@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Distributed Real-Time Drawing Board</title>
+    <style>
+        :root {
+            --panel-bg: #f5f7fb;
+            --ink: #1f2937;
+            --muted: #6b7280;
+            --accent: #0ea5e9;
+            --ok: #16a34a;
+            --warn: #ea580c;
+            --surface: #ffffff;
+            --border: #d1d5db;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        html,
+        body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            font-family: "Segoe UI", "Helvetica Neue", Helvetica, sans-serif;
+            background: linear-gradient(135deg, #e5eef9 0%, #f9fafb 55%, #eef5e9 100%);
+            color: var(--ink);
+            overflow: hidden;
+        }
+
+        .app {
+            display: grid;
+            grid-template-rows: auto 1fr;
+            width: 100%;
+            height: 100%;
+            padding: 12px;
+            gap: 10px;
+        }
+
+        .toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 14px;
+            background: var(--panel-bg);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 10px 14px;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06);
+            animation: slide-down 320ms ease-out;
+        }
+
+        .tool-group {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .tool {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 14px;
+            color: var(--muted);
+        }
+
+        .tool input[type="color"] {
+            width: 34px;
+            height: 34px;
+            border: none;
+            border-radius: 6px;
+            background: transparent;
+            padding: 0;
+            cursor: pointer;
+        }
+
+        .tool input[type="range"] {
+            width: 140px;
+            cursor: pointer;
+        }
+
+        .status {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--muted);
+            padding: 6px 10px;
+            border-radius: 999px;
+            border: 1px solid var(--border);
+            background: var(--surface);
+        }
+
+        .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: var(--warn);
+            transition: background-color 180ms ease-in;
+        }
+
+        .status.connected .dot {
+            background: var(--ok);
+        }
+
+        .board {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            box-shadow: 0 10px 24px rgba(0, 0, 0, 0.08);
+            overflow: hidden;
+            position: relative;
+            animation: fade-in 360ms ease-out;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            background: #ffffff;
+            touch-action: none;
+            cursor: crosshair;
+        }
+
+        .meta {
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        @media (max-width: 720px) {
+            .toolbar {
+                flex-direction: column;
+                align-items: stretch;
+            }
+
+            .tool-group {
+                justify-content: space-between;
+            }
+
+            .tool input[type="range"] {
+                width: 110px;
+            }
+        }
+
+        @keyframes slide-down {
+            from {
+                opacity: 0;
+                transform: translateY(-10px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        @keyframes fade-in {
+            from {
+                opacity: 0;
+            }
+
+            to {
+                opacity: 1;
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="app">
+        <div class="toolbar">
+            <div class="tool-group">
+                <div class="tool">
+                    <label for="colorPicker">Color</label>
+                    <input id="colorPicker" type="color" value="#000000">
+                </div>
+                <div class="tool">
+                    <label for="brushSize">Brush</label>
+                    <input id="brushSize" type="range" min="1" max="16" value="2">
+                    <span id="brushValue">2</span>
+                </div>
+            </div>
+            <div class="tool-group">
+                <div id="statusBadge" class="status">
+                    <span class="dot"></span>
+                    <span id="statusText">Reconnecting...</span>
+                </div>
+                <div class="meta" id="queueInfo">Local queue: 0</div>
+            </div>
+        </div>
+
+        <div class="board">
+            <canvas id="canvas"></canvas>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById("canvas");
+        const ctx = canvas.getContext("2d");
+        const colorPicker = document.getElementById("colorPicker");
+        const brushSize = document.getElementById("brushSize");
+        const brushValue = document.getElementById("brushValue");
+        const statusBadge = document.getElementById("statusBadge");
+        const statusText = document.getElementById("statusText");
+        const queueInfo = document.getElementById("queueInfo");
+
+        const clientId = `client-${Math.random().toString(36).slice(2, 10)}`;
+        const wsUrl = "ws://localhost:3000";
+
+        let ws = null;
+        let reconnectTimer = null;
+        let isDrawing = false;
+        let pendingSegments = [];
+        let sendQueue = [];
+        let lastPoint = null;
+
+        function setStatus(connected) {
+            if (connected) {
+                statusBadge.classList.add("connected");
+                statusText.textContent = "Connected";
+            } else {
+                statusBadge.classList.remove("connected");
+                statusText.textContent = "Reconnecting...";
+            }
+        }
+
+        function updateQueueInfo() {
+            queueInfo.textContent = `Local queue: ${sendQueue.length}`;
+        }
+
+        function resizeCanvas() {
+            const rect = canvas.parentElement.getBoundingClientRect();
+            const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            canvas.width = rect.width;
+            canvas.height = rect.height;
+            if (image.width > 0 && image.height > 0) {
+                ctx.putImageData(image, 0, 0);
+            }
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+        }
+
+        function drawStroke(stroke) {
+            if (!stroke) {
+                return;
+            }
+            ctx.strokeStyle = stroke.color || "#000000";
+            ctx.lineWidth = Number(stroke.width) || 2;
+            ctx.beginPath();
+            ctx.moveTo(stroke.x0, stroke.y0);
+            ctx.lineTo(stroke.x1, stroke.y1);
+            ctx.stroke();
+        }
+
+        function getPointerPos(event) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: event.clientX - rect.left,
+                y: event.clientY - rect.top
+            };
+        }
+
+        function enqueueStroke(stroke) {
+            sendQueue.push(stroke);
+            updateQueueInfo();
+            flushQueue();
+        }
+
+        function flushQueue() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                return;
+            }
+
+            while (sendQueue.length > 0) {
+                const next = sendQueue.shift();
+                ws.send(JSON.stringify({ type: "stroke", stroke: next }));
+            }
+            updateQueueInfo();
+        }
+
+        function connectWebSocket() {
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                setStatus(true);
+                if (reconnectTimer) {
+                    clearTimeout(reconnectTimer);
+                    reconnectTimer = null;
+                }
+                flushQueue();
+            };
+
+            ws.onmessage = (event) => {
+                try {
+                    const message = JSON.parse(event.data);
+                    if (message.type === "stroke" && message.stroke) {
+                        if (message.stroke.clientId === clientId) {
+                            return;
+                        }
+                        drawStroke(message.stroke);
+                    }
+                } catch (error) {
+                    console.error("Invalid message from gateway", error);
+                }
+            };
+
+            ws.onclose = () => {
+                setStatus(false);
+                if (!reconnectTimer) {
+                    reconnectTimer = setTimeout(() => {
+                        reconnectTimer = null;
+                        connectWebSocket();
+                    }, 2000);
+                }
+            };
+
+            ws.onerror = () => {
+                setStatus(false);
+            };
+        }
+
+        canvas.addEventListener("pointerdown", (event) => {
+            canvas.setPointerCapture(event.pointerId);
+            isDrawing = true;
+            pendingSegments = [];
+            lastPoint = getPointerPos(event);
+        });
+
+        canvas.addEventListener("pointermove", (event) => {
+            if (!isDrawing || !lastPoint) {
+                return;
+            }
+
+            const point = getPointerPos(event);
+            const segment = {
+                x0: lastPoint.x,
+                y0: lastPoint.y,
+                x1: point.x,
+                y1: point.y,
+                color: colorPicker.value,
+                width: Number(brushSize.value),
+                clientId,
+                segmentId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+            };
+
+            drawStroke(segment);
+            pendingSegments.push(segment);
+            lastPoint = point;
+        });
+
+        function stopDrawing() {
+            if (!isDrawing) {
+                return;
+            }
+            isDrawing = false;
+            lastPoint = null;
+
+            if (pendingSegments.length > 0) {
+                for (const segment of pendingSegments) {
+                    enqueueStroke(segment);
+                }
+            }
+            pendingSegments = [];
+        }
+
+        canvas.addEventListener("pointerup", stopDrawing);
+        canvas.addEventListener("pointerleave", stopDrawing);
+        canvas.addEventListener("pointercancel", stopDrawing);
+
+        brushSize.addEventListener("input", () => {
+            brushValue.textContent = brushSize.value;
+        });
+
+        window.addEventListener("resize", () => {
+            resizeCanvas();
+        });
+
+        setStatus(false);
+        resizeCanvas();
+        connectWebSocket();
+        updateQueueInfo();
+    </script>
+</body>
+
+</html>
